@@ -96,24 +96,28 @@ async def run_cluster_agent(args: argparse.Namespace) -> None:
                     img_b64 = job_msg.get("imageB64", "")
                     img_bytes = base64.b64decode(img_b64) if img_b64 else b""
 
-                    async with engine_sem:
-                        print(
-                            f"[Agent] Executing job {job_id[:8]} type={job_type} mode={params.get('mode')} "
-                            f"res={params.get('width')}x{params.get('height')} spp={params.get('spp')}",
-                            flush=True,
-                        )
-                        await ws.send(
-                            json.dumps(
-                                {
-                                    "type": "job_started",
-                                    "jobId": job_id,
-                                    "raceId": race_id,
-                                    "nodeId": args.node_id,
-                                    "mode": params.get("mode"),
-                                }
+                    is_tile = int(params.get("tileW", 0)) > 0 and int(params.get("tileH", 0)) > 0
+                    try:
+                        # Hold engine_sem ONLY during C++ TCP execution so base64 + WSS upload
+                        # overlaps with the next prefetched bucket on the GPU/CPU!
+                        async with engine_sem:
+                            print(
+                                f"[Agent] Executing job {job_id[:8]} type={job_type} mode={params.get('mode')} "
+                                f"res={params.get('width')}x{params.get('height')} spp={params.get('spp')}",
+                                flush=True,
                             )
-                        )
-                        try:
+                            if not is_tile:
+                                await ws.send(
+                                    json.dumps(
+                                        {
+                                            "type": "job_started",
+                                            "jobId": job_id,
+                                            "raceId": race_id,
+                                            "nodeId": args.node_id,
+                                            "mode": params.get("mode"),
+                                        }
+                                    )
+                                )
                             res = await asyncio.to_thread(
                                 run_job_tcp,
                                 args.engine_host,
@@ -123,64 +127,64 @@ async def run_cluster_agent(args: argparse.Namespace) -> None:
                                 img_bytes,
                             )
 
-                            raw_b64 = _encode_b64(res["rawJpeg"])
-                            dn_b64 = _encode_b64(res["denoisedJpeg"])
+                        raw_b64 = _encode_b64(res["rawJpeg"])
+                        dn_b64 = _encode_b64(res["denoisedJpeg"])
 
-                            if len(raw_b64) + len(dn_b64) > MAX_WS_SAFE_BYTES and raw_b64 and dn_b64:
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "type": "job_image_part",
-                                            "jobId": job_id,
-                                            "part": "raw",
-                                            "dataB64": raw_b64,
-                                        }
-                                    )
-                                )
-                                raw_b64_inline = ""
-                            else:
-                                raw_b64_inline = raw_b64
-
+                        if len(raw_b64) + len(dn_b64) > MAX_WS_SAFE_BYTES and raw_b64 and dn_b64:
                             await ws.send(
                                 json.dumps(
                                     {
-                                        "type": "job_result",
+                                        "type": "job_image_part",
                                         "jobId": job_id,
-                                        "raceId": race_id,
-                                        "nodeId": args.node_id,
-                                        "nodeLabel": hw_label,
-                                        "deviceName": res["deviceName"],
-                                        "mode": params.get("mode"),
-                                        "width": res["width"],
-                                        "height": res["height"],
-                                        "metrics": res["metrics"],
-                                        "rawJpegB64": raw_b64_inline,
-                                        "denoisedJpegB64": dn_b64,
+                                        "part": "raw",
+                                        "dataB64": raw_b64,
                                     }
                                 )
                             )
-                            m = res["metrics"]
-                            print(
-                                f"[Agent] Done job {job_id[:8]}: total={m['tEngineTotalMs']}ms "
-                                f"(RT={m['tRaytraceMs']}ms, NLM={m['tDenoiseMs']}ms)",
-                                flush=True,
+                            raw_b64_inline = ""
+                        else:
+                            raw_b64_inline = raw_b64
+
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "job_result",
+                                    "jobId": job_id,
+                                    "raceId": race_id,
+                                    "nodeId": args.node_id,
+                                    "nodeLabel": hw_label,
+                                    "deviceName": res["deviceName"],
+                                    "mode": params.get("mode"),
+                                    "width": res["width"],
+                                    "height": res["height"],
+                                    "metrics": res["metrics"],
+                                    "rawJpegB64": raw_b64_inline,
+                                    "denoisedJpegB64": dn_b64,
+                                }
                             )
-                        except Exception as job_exc:
-                            print(f"[Agent] Job {job_id[:8]} failed: {job_exc}", flush=True)
-                            try:
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "type": "job_error",
-                                            "jobId": job_id,
-                                            "raceId": race_id,
-                                            "nodeId": args.node_id,
-                                            "error": str(job_exc),
-                                        }
-                                    )
+                        )
+                        m = res["metrics"]
+                        print(
+                            f"[Agent] Done job {job_id[:8]}: total={m['tEngineTotalMs']}ms "
+                            f"(RT={m['tRaytraceMs']}ms, NLM={m['tDenoiseMs']}ms)",
+                            flush=True,
+                        )
+                    except Exception as job_exc:
+                        print(f"[Agent] Job {job_id[:8]} failed: {job_exc}", flush=True)
+                        try:
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "job_error",
+                                        "jobId": job_id,
+                                        "raceId": race_id,
+                                        "nodeId": args.node_id,
+                                        "error": str(job_exc),
+                                    }
                                 )
-                            except Exception:
-                                pass
+                            )
+                        except Exception:
+                            pass
 
                 try:
                     async for raw_msg in ws:

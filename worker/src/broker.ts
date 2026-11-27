@@ -85,6 +85,7 @@ interface PendingJob {
   failoverReason?: string;
   rawPartB64: string;
   saveHistory: boolean;
+  silentEvents: boolean;
   resolve: (value: JobResultPayload) => void;
   reject: (err: Error) => void;
   timeoutId: ReturnType<typeof setTimeout>;
@@ -314,6 +315,7 @@ export class ClusterBrokerDO extends DurableObject<Env> {
     lane?: string | null;
     allowFailover?: boolean;
     saveHistory?: boolean;
+    silentEvents?: boolean;
   }): Promise<JobResultPayload> {
     const requestedMode = options.requestedMode ?? options.params.mode ?? "auto";
     const selection = this.pickNodeForRequest(options.preferredNodeId, requestedMode);
@@ -354,13 +356,16 @@ export class ClusterBrokerDO extends DurableObject<Env> {
         failoverReason: selection.failoverReason,
         rawPartB64: "",
         saveHistory: options.saveHistory ?? true,
+        silentEvents: options.silentEvents ?? false,
         resolve,
         reject,
         timeoutId,
       };
 
       this.pendingJobs.set(jobId, pending);
-      this.setNodeBusy(selection.meta.nodeId, true, jobId);
+      if (!pending.silentEvents) {
+        this.setNodeBusy(selection.meta.nodeId, true, jobId);
+      }
 
       try {
         selection.ws.send(
@@ -373,21 +378,25 @@ export class ClusterBrokerDO extends DurableObject<Env> {
             imageB64: pending.imageB64,
           })
         );
-        this.broadcastToClients({
-          type: "job_dispatched",
-          jobId,
-          raceId: pending.raceId,
-          lane: pending.lane,
-          nodeId: selection.meta.nodeId,
-          nodeLabel: selection.meta.label,
-          mode: selection.resolvedMode,
-          failoverUsed: selection.failoverUsed,
-          failoverReason: selection.failoverReason,
-        });
+        if (!pending.silentEvents) {
+          this.broadcastToClients({
+            type: "job_dispatched",
+            jobId,
+            raceId: pending.raceId,
+            lane: pending.lane,
+            nodeId: selection.meta.nodeId,
+            nodeLabel: selection.meta.label,
+            mode: selection.resolvedMode,
+            failoverUsed: selection.failoverUsed,
+            failoverReason: selection.failoverReason,
+          });
+        }
       } catch (err) {
         clearTimeout(timeoutId);
         this.pendingJobs.delete(jobId);
-        this.setNodeBusy(selection.meta.nodeId, false, null);
+        if (!pending.silentEvents) {
+          this.setNodeBusy(selection.meta.nodeId, false, null);
+        }
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -638,6 +647,27 @@ export class ClusterBrokerDO extends DurableObject<Env> {
 
         let doneCount = 0;
         let failedCount = 0;
+        let speculativeWins = 0;
+
+        // Heterogeneous scheduling state:
+        // - GPU pulls heavy center tiles from queue front (shift) with deep WAN pipelining (Little's Law)
+        // - CPU pulls light outer corner tiles from queue back (pop) with EMA Tail-Cut Guard
+        // - Idle GPU runs MapReduce-style Speculative Backup on any in-flight CPU tile -> zero tail latency!
+        const completedKeys = new Set<number>();
+        const inFlightCpu = new Map<number, TileTask>();
+        const speculatedKeys = new Set<number>();
+        const gpuSlots = Math.min(8, Math.max(3, Math.ceil(totalBuckets / 3)));
+
+        let gpuAvgMs = 45;
+        let gpuSamples = 0;
+        let cpuAvgMs = 450;
+        let cpuSamples = 0;
+        let cpuDispatchedCount = 0;
+
+        let resolveAllDone: (() => void) | null = null;
+        const allDonePromise = new Promise<void>((resolve) => {
+          resolveAllDone = resolve;
+        });
 
         const pickBestModeForNode = (caps: string[], requested: string): string => {
           if (requested && requested !== "auto" && caps.includes(requested)) return requested;
@@ -661,30 +691,82 @@ export class ClusterBrokerDO extends DurableObject<Env> {
             };
           }
 
-          while (queue.length > 0) {
-            const tile = queue.shift();
-            if (!tile) break;
-
+          while (completedKeys.size < totalBuckets) {
             // Stop pulling if this node disconnected
-            const stillOnline = this.listNodesPublic().some((n) => n.nodeId === node.nodeId);
-            if (!stillOnline) {
-              queue.unshift(tile);
-              break;
+            const onlineNodes = this.listNodesPublic();
+            const stillOnline = onlineNodes.some((n) => n.nodeId === node.nodeId);
+            if (!stillOnline) break;
+
+            let tile: TileTask | undefined;
+            let wasSpeculative = false;
+
+            if (node.hasCuda) {
+              // 1. Pull heaviest center tiles from front of queue
+              while (queue.length > 0 && !tile) {
+                const candidate = queue.shift();
+                if (candidate && !completedKeys.has(candidate.index)) {
+                  tile = candidate;
+                }
+              }
+              // 2. Speculative Backup (MapReduce): if queue is empty, rescue any straggler CPU tile!
+              if (!tile && inFlightCpu.size > 0) {
+                for (const [tIdx, cpuTile] of inFlightCpu.entries()) {
+                  if (!completedKeys.has(tIdx) && !speculatedKeys.has(tIdx)) {
+                    speculatedKeys.add(tIdx);
+                    tile = cpuTile;
+                    wasSpeculative = true;
+                    break;
+                  }
+                }
+              }
+            } else {
+              // CPU node: heterogeneous Tail-Cut Guard + pull lightest outer corner tiles from queue back
+              const liveGpus = onlineNodes.filter((n) => n.hasCuda && n.nodeId !== node.nodeId).length;
+              if (queue.length === 0) break;
+
+              if (liveGpus > 0) {
+                if (cpuDispatchedCount === 0) {
+                  // Always let CPU contribute 1 outer corner bucket at t=0 when there are >= 2 buckets
+                  if (queue.length < 2) break;
+                } else {
+                  // Only pull another bucket if remaining GPU work exceeds 1 CPU bucket (prevents tail latency!)
+                  const remainingGpuEstMs = (queue.length / liveGpus) * gpuAvgMs;
+                  if (queue.length <= gpuSlots || (gpuSamples > 0 && cpuSamples > 0 && remainingGpuEstMs < cpuAvgMs * 1.15)) {
+                    break;
+                  }
+                }
+              }
+
+              while (queue.length > 0 && !tile) {
+                const candidate = queue.pop();
+                if (candidate && !completedKeys.has(candidate.index)) {
+                  tile = candidate;
+                }
+              }
+              if (tile) {
+                cpuDispatchedCount++;
+                inFlightCpu.set(tile.index, tile);
+              }
             }
 
-            this.broadcastToClients({
-              type: "bucket_started",
-              bucketJobId,
-              tileX: tile.tileX,
-              tileY: tile.tileY,
-              tileW: tile.tileW,
-              tileH: tile.tileH,
-              nodeId: node.nodeId,
-              nodeLabel: node.label,
-              hasCuda: node.hasCuda,
-              mode,
-            });
+            if (!tile) break;
 
+            if (!wasSpeculative) {
+              this.broadcastToClients({
+                type: "bucket_started",
+                bucketJobId,
+                tileX: tile.tileX,
+                tileY: tile.tileY,
+                tileW: tile.tileW,
+                tileH: tile.tileH,
+                nodeId: node.nodeId,
+                nodeLabel: node.label,
+                hasCuda: node.hasCuda,
+                mode,
+              });
+            }
+
+            const tileStart = Date.now();
             try {
               const res = await this.dispatchJob({
                 jobType: "path_trace",
@@ -703,7 +785,28 @@ export class ClusterBrokerDO extends DurableObject<Env> {
                 requestedMode: mode,
                 allowFailover: false,
                 saveHistory: false,
+                silentEvents: true,
               });
+
+              const tileWallMs = Math.max(1, Date.now() - tileStart);
+              if (node.hasCuda) {
+                const sample = Math.max(1, res.metrics.tEngineTotalMs || tileWallMs);
+                gpuAvgMs = gpuSamples === 0 ? sample : gpuAvgMs * 0.6 + sample * 0.4;
+                gpuSamples++;
+              } else {
+                inFlightCpu.delete(tile.index);
+                cpuAvgMs = cpuSamples === 0 ? tileWallMs : cpuAvgMs * 0.6 + tileWallMs * 0.4;
+                cpuSamples++;
+              }
+
+              // Deduplicate if speculative backup (or original CPU) already finished this tile
+              if (completedKeys.has(tile.index)) {
+                continue;
+              }
+              completedKeys.add(tile.index);
+              if (wasSpeculative) {
+                speculativeWins++;
+              }
 
               doneCount++;
               nodeStats[node.nodeId].buckets++;
@@ -734,7 +837,23 @@ export class ClusterBrokerDO extends DurableObject<Env> {
                 totalBuckets,
                 ...item,
               });
+
+              if (completedKeys.size >= totalBuckets && resolveAllDone) {
+                resolveAllDone();
+                resolveAllDone = null;
+              }
             } catch {
+              if (!node.hasCuda) {
+                inFlightCpu.delete(tile.index);
+              }
+              if (completedKeys.has(tile.index)) {
+                continue;
+              }
+              if (wasSpeculative) {
+                // Speculative duplicate failed — original CPU is still running it
+                speculatedKeys.delete(tile.index);
+                break;
+              }
               // Node dropped or errored — requeue bucket for surviving node(s)!
               const remainingNodes = this.listNodesPublic().filter((n) => n.nodeId !== node.nodeId);
               if (remainingNodes.length > 0) {
@@ -751,27 +870,37 @@ export class ClusterBrokerDO extends DurableObject<Env> {
           }
         };
 
-        // Double-buffered pipelining: keep 2 buckets in-flight per CUDA GPU node to hide WAN RTT!
+        // Deep WAN pipelining for CUDA GPU nodes (Little's Law) to keep GPU saturated ~100%!
         const runRound = async (nodesForRound: typeof participants) => {
           const loops: Array<Promise<void>> = [];
           for (const n of nodesForRound) {
-            const slots = n.hasCuda ? 2 : 1;
+            const slots = n.hasCuda ? gpuSlots : 1;
             for (let s = 0; s < slots; s++) {
               loops.push(runWorkerLoop(n));
             }
           }
-          await Promise.all(loops);
+          // Return immediately the instant all unique buckets finish (never block on discarded speculative duplicates!)
+          await Promise.race([Promise.all(loops), allDonePromise]);
         };
 
         await runRound(participants);
 
-        // Edge-case recovery: if GPU dropped on the very last bucket after CPU had already exited its loop,
-        // wake any surviving online nodes to drain the requeued bucket(s) cleanly!
+        // Edge-case recovery: if GPU dropped mid-render after CPU had exited its Tail-Cut loop,
+        // re-enqueue any unfinished tiles and wake all surviving nodes to finish cleanly!
         let recoveryAttempts = 0;
-        while (queue.length > 0 && recoveryAttempts < 4) {
+        while (completedKeys.size < totalBuckets && recoveryAttempts < 4) {
           recoveryAttempts++;
+          for (const t of tiles) {
+            if (!completedKeys.has(t.index) && !inFlightCpu.has(t.index) && !queue.some((q) => q.index === t.index)) {
+              queue.push(t);
+            }
+          }
           const survivors = this.listNodesPublic();
           if (survivors.length === 0) break;
+          if (queue.length === 0 && inFlightCpu.size > 0) {
+            await Promise.race([allDonePromise, new Promise((r) => setTimeout(r, 15_000))]);
+            break;
+          }
           await runRound(survivors);
         }
 
@@ -833,6 +962,7 @@ export class ClusterBrokerDO extends DurableObject<Env> {
           totalBuckets,
           completed: completedBuckets.length,
           failed: failedCount,
+          speculativeWins,
           wallMs,
           totalRays,
           nodeStats: Object.values(nodeStats),
@@ -1083,7 +1213,7 @@ export class ClusterBrokerDO extends DurableObject<Env> {
     if (mtype === "job_started") {
       const jobId = String(msg.jobId ?? "");
       const pending = this.pendingJobs.get(jobId);
-      if (pending) {
+      if (pending && !pending.silentEvents) {
         this.broadcastToClients({
           type: "job_started",
           jobId,
@@ -1113,7 +1243,9 @@ export class ClusterBrokerDO extends DurableObject<Env> {
 
       clearTimeout(pending.timeoutId);
       this.pendingJobs.delete(jobId);
-      this.setNodeBusy(att.nodeId, false, null);
+      if (!pending.silentEvents) {
+        this.setNodeBusy(att.nodeId, false, null);
+      }
 
       const wallMs = Date.now() - pending.dispatchedAt;
       const rawMetrics = (msg.metrics ?? {}) as Record<string, number>;
@@ -1154,20 +1286,22 @@ export class ClusterBrokerDO extends DurableObject<Env> {
       if (pending.saveHistory) {
         this.saveBenchmarkRun(pending, result);
       }
-      const previewB64 = pending.lane ? (result.denoisedJpegB64 || result.rawJpegB64) : "";
-      this.broadcastToClients({
-        type: "job_completed",
-        jobId,
-        raceId: pending.raceId,
-        lane: pending.lane,
-        nodeId: result.nodeId,
-        nodeLabel: result.nodeLabel,
-        mode: result.mode,
-        metrics: result.metrics,
-        previewJpegB64: previewB64.length < 750_000 ? previewB64 : "",
-        failoverUsed: result.failoverUsed,
-        failoverReason: result.failoverReason,
-      });
+      if (!pending.silentEvents) {
+        const previewB64 = pending.lane ? (result.denoisedJpegB64 || result.rawJpegB64) : "";
+        this.broadcastToClients({
+          type: "job_completed",
+          jobId,
+          raceId: pending.raceId,
+          lane: pending.lane,
+          nodeId: result.nodeId,
+          nodeLabel: result.nodeLabel,
+          mode: result.mode,
+          metrics: result.metrics,
+          previewJpegB64: previewB64.length < 750_000 ? previewB64 : "",
+          failoverUsed: result.failoverUsed,
+          failoverReason: result.failoverReason,
+        });
+      }
 
       pending.resolve(result);
       return;
@@ -1180,7 +1314,9 @@ export class ClusterBrokerDO extends DurableObject<Env> {
 
       clearTimeout(pending.timeoutId);
       this.pendingJobs.delete(jobId);
-      this.setNodeBusy(att.nodeId, false, null);
+      if (!pending.silentEvents) {
+        this.setNodeBusy(att.nodeId, false, null);
+      }
       pending.reject(new Error(String(msg.error ?? "Engine job failed")));
     }
   }

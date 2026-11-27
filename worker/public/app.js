@@ -602,10 +602,10 @@
       redrawBucketOverlay();
 
       // Adaptive JPEG compression so even 4K (3840x2160) stays safely below Cloudflare's 1 MiB WS cap!
-      let stitchedUrl = bc.toDataURL("image/jpeg", fullW >= 2560 ? 0.74 : 0.84);
+      let stitchedUrl = bc.toDataURL("image/jpeg", fullW >= 2560 ? 0.68 : 0.78);
       let stitchedB64 = stitchedUrl.split(",")[1] || "";
       if (stitchedB64.length > 680000) {
-        stitchedUrl = bc.toDataURL("image/jpeg", 0.62);
+        stitchedUrl = bc.toDataURL("image/jpeg", 0.58);
         stitchedB64 = stitchedUrl.split(",")[1] || "";
       }
       if (stitchedB64.length > 680000) {
@@ -686,7 +686,8 @@
       const sumRt = (data.nodeStats || []).reduce((a, s) => a + s.raytraceMs, 0);
       const mrays = data.totalRays > 0 && data.wallMs > 0 ? ` • ${(data.totalRays / (data.wallMs * 1000)).toFixed(1)} MRays/s` : "";
 
-      $("viewerTitle").textContent = `Team Render Buckets (${contribStr})${parallelLabel}`;
+      const specLabel = data.speculativeWins > 0 ? ` • ⚡ Backup Especulativo: ${data.speculativeWins}` : "";
+      $("viewerTitle").textContent = `Team Render Buckets (${contribStr})${parallelLabel}${specLabel}`;
       $("viewerMeta").textContent = `${fullW}×${fullH} @ ${body.params.spp} SPP • ${contribStr}${mrays}`;
       renderBreakdown({
         rt: data.wallMs,
