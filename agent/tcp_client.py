@@ -91,7 +91,7 @@ def _send_request(
         1 if p.get("nlmEnabled", True) else 0,
         int(p.get("nlmPatchRadius", 2)),
         int(p.get("nlmSearchRadius", 6)),
-        float(p.get("nlmH", 0.20)),
+        float(p.get("nlmH", 0.11)),
         int(p.get("seed", 42)),
         len(payload),
         int(p.get("tileX", 0)),
