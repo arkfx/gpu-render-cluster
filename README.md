@@ -3,6 +3,7 @@
 Plataforma distribuída de renderização fotorrealista (**Path Tracing 3D** até **4K UHD / 2048 SPP / 24 Bounces**), remoção de ruído em GPU (**Non-Local Means — NLM Denoising**, padrão calibrado `Patch=2, Busca=6, h=0.11`) e pós-processamento paralelo em CPU (**Bloom Cinematográfico + Vinheta**), desenvolvida para a disciplina de **Sistemas Distribuídos**.
 
 - **Dashboard Web ao vivo (Cloudflare Edge):** https://gpu-render-cluster.arkfx.workers.dev
+- **Resultados e Benchmarks Completos:** [`resultados.md`](resultados.md)
 - **Slides da Apresentação (15 slides em PDF):** [`slides/Apresentacao_Sistemas_Distribuidos.pdf`](slides/Apresentacao_Sistemas_Distribuidos.pdf)
 - **Notebook GPU (Google Colab T4):** [`colab/apresentacao_colab.ipynb`](colab/apresentacao_colab.ipynb)
 
@@ -14,6 +15,14 @@ Plataforma distribuída de renderização fotorrealista (**Path Tracing 3D** at�
 - **Pós-Processamento Heterogêneo Paralelo (Estágio 2):** executa **NLM Denoising na GPU CUDA** (`cuda_shared` com *Shared Memory*, `MAE = 0`) simultaneamente ao **Bloom Cinematográfico na CPU OpenMP** (`OP_POSTFX_BLOOM`).
 - **Modo Corrida (*Race*):** dispara `CPU Local (OpenMP)` vs. `Google Colab Remoto (CUDA T4)` lado a lado com revelação instantânea do vencedor e slider interativo **Antes / Depois**.
 - **Tolerância a Falhas + Modo Offline:** failover automático em tempo real se a GPU desconectar durante a renderização + **Modo Offline** 100% local sobre Socket TCP.
+
+---
+
+## Resumo dos Resultados
+- **HD `1280×720 @ 32 SPP + NLM`:** CPU 1 thread `37,85 s` → CPU OpenMP 16T `4,36 s` (**8,7×**) → GPU Colab T4 `0,20 s` no motor (**190×**) / `0,47 s` ponta a ponta via Cloudflare (**81× vs 1T • 9,4× vs 16T**).
+- **Cooperação GPU + CPU (Team Render):** **-12,8%** em 720p (`407 ms` vs `467 ms`), **-9,1%** em 1080p (`1.396 ms` vs `1.535 ms` com *Backup Especulativo*) e **-8,5%** em 4K UHD (`2,79 s` vs `3,04 s`).
+
+Veja todas as tabelas, gráficos comparativos e imagens Antes/Depois em **[`resultados.md`](resultados.md)**.
 
 ---
 
@@ -49,10 +58,11 @@ gpu-render-cluster/
 │   └── public/              # index.html, styles.css, viewport3d.js, app.js
 ├── colab/
 │   └── apresentacao_colab.ipynb
-└── slides/
-    ├── Apresentacao_Sistemas_Distribuidos.pdf
-    ├── build_slides.py
-    └── assets/
+├── slides/
+│   ├── Apresentacao_Sistemas_Distribuidos.pdf
+│   ├── build_slides.py
+│   └── assets/
+└── resultados.md            # Benchmarks completos (CPU 1T vs OpenMP vs CUDA vs GPU+CPU)
 ```
 
 ---
