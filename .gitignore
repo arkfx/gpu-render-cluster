@@ -1,0 +1,33 @@
+# Compiled binaries & archives
+engine/engine_cpu
+engine/engine_cuda
+engine/engine_cpu.exe
+engine/engine_cuda.exe
+*.o
+*.obj
+*.exp
+*.lib
+*.zip
+
+# Node / Wrangler / Secrets
+worker/node_modules/
+worker/.wrangler/
+worker/.dev.vars
+worker/worker-configuration.d.ts
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Temporary slide render artifacts
+slides/_tmp_html/
+slides/rendered/
+
+# Benchmark outputs (keep slide assets!)
+*.csv
+*.jpg
+*.png
+!slides/assets/*.jpg
+!slides/assets/*.png

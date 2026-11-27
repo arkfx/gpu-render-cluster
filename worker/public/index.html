@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GPUR Studio — Cinema 4D-Style Distributed CUDA + OpenMP Renderer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-mark">◆</div>
+      <div>
+        <h1>GPUR Studio</h1>
+        <p class="subtitle">Team Render por Buckets (CUDA + OpenMP) • NLM GPU + Bloom CPU Paralelo • Cloudflare Edge</p>
+      </div>
+    </div>
+
+    <div class="view-switcher" role="group" aria-label="Layout do Viewport">
+      <button class="pill-btn active" data-view="split">◫ Split (Wire + Render)</button>
+      <button class="pill-btn" data-view="3d">🧊 Só Wireframe</button>
+      <button class="pill-btn" data-view="render">🖼 Só Render</button>
+    </div>
+
+    <div class="cluster-status">
+      <span id="connBadge" class="badge badge-muted">Conectando...</span>
+      <div id="nodesBar" class="nodes-bar"></div>
+    </div>
+  </header>
+
+  <div id="failoverBanner" class="banner hidden"></div>
+
+  <main class="studio-shell">
+    <!-- Left Inspector -->
+    <aside class="inspector">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="pathtrace">Path Tracing 3D</button>
+        <button class="tab-btn" data-tab="upload">Upload Foto → NLM</button>
+      </div>
+
+      <!-- TAB 1: Path Tracing -->
+      <section id="tab-pathtrace" class="tab-content active">
+        <div class="prop-card">
+          <div class="prop-header">Cena 3D &amp; Câmera</div>
+          <div class="field-group">
+            <label for="sceneSelect">Cena (6 presets)</label>
+            <select id="sceneSelect">
+              <option value="cornell" selected>Cornell Box (Iluminação Global)</option>
+              <option value="spheres">Esferas Clássicas (Vidro / Metal)</option>
+              <option value="studio">Estúdio Neon (3 Luzes Emissivas)</option>
+              <option value="planetary">Sistema Planetário (Eclipse Espacial)</option>
+              <option value="prism">Galeria de Vidro &amp; Espelhos (Multi-Bounce)</option>
+              <option value="pyramid">Pirâmide de Materiais (Benchmark)</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="yawRange">Yaw <strong id="yawVal">0°</strong></label>
+              <input id="yawRange" type="range" min="-22" max="22" step="1" value="0" />
+            </div>
+            <div class="field-group">
+              <label for="pitchRange">Pitch <strong id="pitchVal">5°</strong></label>
+              <input id="pitchRange" type="range" min="0" max="16" step="1" value="5" />
+            </div>
+          </div>
+          <div class="field-group" style="margin-bottom:0;">
+            <label for="distRange">Distância <strong id="distVal">4.6</strong></label>
+            <input id="distRange" type="range" min="3.6" max="5.1" step="0.1" value="4.6" />
+          </div>
+        </div>
+
+        <div class="prop-card">
+          <div class="prop-header">Estágio 1 — Path Tracing &amp; Buckets</div>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="resSelect">Resolução</label>
+              <select id="resSelect">
+                <option value="480x270">480 × 270</option>
+                <option value="640x360" selected>640 × 360</option>
+                <option value="960x540">960 × 540</option>
+                <option value="1280x720">1280 × 720 (HD)</option>
+                <option value="1920x1080">1920 × 1080 (Full HD)</option>
+                <option value="2560x1440">2560 × 1440 (2K QHD)</option>
+                <option value="3840x2160">3840 × 2160 (4K UHD)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="bucketGridSelect">Grade Buckets (C4D)</label>
+              <select id="bucketGridSelect">
+                <option value="2x2">2 × 2 (4 buckets)</option>
+                <option value="3x2">3 × 2 (6 buckets)</option>
+                <option value="4x3" selected>4 × 3 (12 buckets)</option>
+                <option value="4x4">4 × 4 (16 buckets)</option>
+                <option value="6x4">6 × 4 (24 buckets — 4K)</option>
+                <option value="6x6">6 × 6 (36 buckets — 4K)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="sppRange">Samples (SPP): <strong id="sppVal">64</strong></label>
+            <input id="sppRange" type="range" min="4" max="2048" step="4" value="64" />
+            <div class="quick-pills">
+              <button type="button" class="q-pill" data-spp="64">64</button>
+              <button type="button" class="q-pill" data-spp="256">256</button>
+              <button type="button" class="q-pill" data-spp="512">512</button>
+              <button type="button" class="q-pill" data-spp="1024">1024</button>
+              <button type="button" class="q-pill" data-spp="2048">2048</button>
+            </div>
+          </div>
+
+          <div class="field-group" style="margin-bottom:0;">
+            <label for="bouncesRange">Max Bounces (Reflexos): <strong id="bouncesVal">6</strong></label>
+            <input id="bouncesRange" type="range" min="2" max="24" step="1" value="6" />
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Upload Image -->
+      <section id="tab-upload" class="tab-content">
+        <div class="prop-card">
+          <div class="prop-header">Foto Real → NLM Denoiser</div>
+          <div class="upload-box" id="uploadDropzone">
+            <input type="file" id="imageFileInput" accept="image/png,image/jpeg,image/webp" hidden />
+            <p><strong>Clique ou arraste uma foto</strong> (PNG/JPG)</p>
+            <p class="hint">Redimensionada automaticamente ≤ 960×540</p>
+          </div>
+          <div id="uploadPreviewWrap" class="upload-preview hidden">
+            <canvas id="uploadCanvas"></canvas>
+            <div class="field-group" style="margin-top: 8px;">
+              <label for="noiseRange">Injetar Ruído Gaussiano: <strong id="noiseVal">28</strong></label>
+              <input id="noiseRange" type="range" min="0" max="70" step="2" value="28" />
+            </div>
+            <p id="uploadInfo" class="hint"></p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Stage 2: Parallel Heterogeneous Post-Processing (GPU NLM + CPU Bloom) -->
+      <div class="prop-card">
+        <div class="prop-header">Estágio 2 — Pós-Processamento Paralelo</div>
+        <div class="stage-row">
+          <label class="switch">
+            <input id="nlmEnabled" type="checkbox" checked />
+            <span>⚡ <strong>NLM Denoiser</strong> <small class="tag-gpu">GPU CUDA</small></span>
+          </label>
+        </div>
+        <div class="field-row" style="margin-top:6px;">
+          <div class="field-group">
+            <label for="patchRange">Patch: <strong id="patchVal">2</strong> <span class="hint">(5×5)</span></label>
+            <input id="patchRange" type="range" min="1" max="3" step="1" value="2" />
+          </div>
+          <div class="field-group">
+            <label for="searchRange">Busca: <strong id="searchVal">6</strong> <span class="hint">(13×13)</span></label>
+            <input id="searchRange" type="range" min="2" max="10" step="1" value="6" />
+          </div>
+        </div>
+        <div class="field-group">
+          <label for="nlmHRange">Força NLM (h): <strong id="nlmHVal">0.20</strong></label>
+          <input id="nlmHRange" type="range" min="0.04" max="0.50" step="0.01" value="0.20" />
+        </div>
+
+        <hr class="mini-div" />
+
+        <div class="stage-row">
+          <label class="switch">
+            <input id="bloomEnabled" type="checkbox" checked />
+            <span>✨ <strong>Bloom + Vinheta</strong> <small class="tag-cpu">CPU OpenMP</small></span>
+          </label>
+        </div>
+        <p class="hint" style="margin-top:4px;">Executado na <strong>CPU local em paralelo</strong> com o NLM da GPU CUDA!</p>
+      </div>
+
+      <!-- Dispatch & Race Controls -->
+      <div class="prop-card">
+        <div class="prop-header">Orquestração Distribuída</div>
+        <div class="actions">
+          <button id="btnBuckets" class="btn btn-hero">⚡ Render Distribuído (Buckets C4D)</button>
+          <button id="btnRender" class="btn btn-primary">▶ Render Único (1 Nó)</button>
+          <button id="btnRace" class="btn btn-accent">🏁 Corrida: CPU vs GPU</button>
+        </div>
+
+        <details class="race-config">
+          <summary>Opções de nó único / pistas da Corrida</summary>
+          <div class="field-group" style="margin-top:8px;">
+            <label for="nodeSelect">Nó Alvo (Render Único)</label>
+            <select id="nodeSelect">
+              <option value="auto">Automático (Prefere GPU CUDA + Failover)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="modeSelect">Backend</label>
+            <select id="modeSelect">
+              <option value="auto" selected>Automático (Melhor disponível)</option>
+              <option value="cuda_shared">CUDA Shared Memory (Tiling)</option>
+              <option value="cuda_global">CUDA Memória Global</option>
+              <option value="cpu_omp">CPU OpenMP (Multi-core)</option>
+              <option value="cpu_seq">CPU Sequencial (1 thread)</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <div class="field-group">
+              <label for="raceLeftNode">Pista A (CPU)</label>
+              <select id="raceLeftNode"><option value="">Auto (CPU)</option></select>
+              <select id="raceLeftMode" style="margin-top:4px;">
+                <option value="cpu_omp" selected>cpu_omp</option>
+                <option value="cpu_seq">cpu_seq</option>
+                <option value="cuda_global">cuda_global</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="raceRightNode">Pista B (GPU)</label>
+              <select id="raceRightNode"><option value="">Auto (GPU)</option></select>
+              <select id="raceRightMode" style="margin-top:4px;">
+                <option value="cuda_shared" selected>cuda_shared</option>
+                <option value="cuda_global">cuda_global</option>
+                <option value="cpu_omp">cpu_omp</option>
+              </select>
+            </div>
+          </div>
+        </details>
+      </div>
+    </aside>
+
+    <!-- Main Right Studio Area -->
+    <section class="studio-main">
+      <!-- Dual Viewport Stage -->
+      <div id="viewportStage" class="viewport-stage mode-split">
+        <!-- Pane 1: Wireframe 3D Camera Setup -->
+        <div id="pane3d" class="viewport-pane">
+          <div class="vp-bar">
+            <div class="vp-title">
+              <span class="vp-badge vp-badge-orange">WIREFRAME 3D</span>
+              <span class="vp-hud">Arraste para posicionar a câmera • Scroll para zoom</span>
+            </div>
+            <div class="vp-tools">
+              <div class="mat-legend" title="Legenda de materiais no wireframe">
+                <span class="ml-glass">● Vidro</span>
+                <span class="ml-metal">● Metal</span>
+                <span class="ml-light">● Luz</span>
+              </div>
+              <button id="btnGridToggle" class="icon-btn active" title="Mostrar/Ocultar Grade">⊞</button>
+              <button id="btnResetCam" class="icon-btn" title="Resetar Câmera">↺</button>
+            </div>
+          </div>
+
+          <div class="vp-canvas-wrap">
+            <canvas id="glViewport"></canvas>
+            <canvas id="gizmoCanvas" class="gizmo-canvas" width="76" height="76"></canvas>
+            <div id="vpCamOverlay" class="vp-overlay-bl">Cornell Box • Yaw 0° Pitch 5° Dist 4.6</div>
+          </div>
+        </div>
+
+        <!-- Pane 2: Cinema 4D Live Bucket Progress + Final Before/After Slider -->
+        <div id="paneRender" class="viewport-pane">
+          <div class="vp-bar">
+            <div class="vp-title">
+              <span class="vp-badge vp-badge-cyan">RENDER OUTPUT</span>
+              <span id="viewerMeta" class="vp-hud">Clique em "⚡ Render Distribuído (Buckets C4D)"</span>
+            </div>
+            <div class="vp-tools">
+              <div id="layerPills" class="layer-pills hidden">
+                <button class="layer-btn active" data-layer="final">Final (GPU+CPU)</button>
+                <button class="layer-btn" data-layer="nlm">Só NLM (GPU)</button>
+                <button class="layer-btn" data-layer="bloom">Mapa Bloom (CPU)</button>
+              </div>
+              <div id="liveTimer" class="timer-pill hidden">0.00 s</div>
+            </div>
+          </div>
+
+          <div id="compareContainer" class="compare-container">
+            <div id="emptyState" class="empty-state">
+              <p><strong>Renderizador Progressivo por Buckets (Estilo Cinema 4D)</strong></p>
+              <p class="hint">Posicione a câmera no wireframe ao lado e clique em <strong>⚡ Render Distribuído</strong> para assistir os buckets sendo renderizados ao vivo por <strong>GPU CUDA + CPU OpenMP</strong>!</p>
+            </div>
+
+            <!-- Live Cinema 4D Bucket Canvas -->
+            <canvas id="bucketCanvas" class="bucket-canvas hidden"></canvas>
+            <canvas id="bucketOverlay" class="bucket-overlay hidden"></canvas>
+
+            <!-- Final Before / After Comparison Slider -->
+            <img id="imgDenoised" class="compare-img hidden" alt="Depois (NLM + Bloom)" />
+            <div id="rawOverlay" class="compare-overlay hidden">
+              <img id="imgRaw" class="compare-img" alt="Antes (Path Tracing bruto)" />
+            </div>
+            <div id="sliderHandle" class="slider-handle hidden">
+              <div class="slider-knob">◀ ▶</div>
+            </div>
+            <span id="tagBefore" class="img-tag tag-left hidden">ANTES (Bruto)</span>
+            <span id="tagAfter" class="img-tag tag-right hidden">DEPOIS (NLM + Bloom)</span>
+
+            <!-- Live Bucket Progress Overlay Bar -->
+            <div id="bucketProgressWrap" class="bucket-progress-wrap hidden">
+              <div class="bp-top">
+                <span id="bpStatusText">Preparando buckets...</span>
+                <span id="bpNodeContrib"></span>
+              </div>
+              <div class="bp-track"><div id="bpFill" class="bp-fill"></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Timing & Parallel Breakdown Bar -->
+      <div id="breakdownWrap" class="panel breakdown-panel hidden">
+        <div class="breakdown-top">
+          <strong id="viewerTitle">Métricas do Último Render</strong>
+          <div class="breakdown-stats" id="breakdownStats"></div>
+        </div>
+        <div class="stacked-bar" id="stackedBar"></div>
+        <div class="legend">
+          <span><i class="dot c-rt"></i>Path Tracing</span>
+          <span><i class="dot c-nlm"></i>NLM Denoiser (GPU)</span>
+          <span><i class="dot c-bloom"></i>Bloom FX (CPU OpenMP)</span>
+          <span><i class="dot c-pcie"></i>PCIe (H2D+D2H)</span>
+          <span><i class="dot c-net"></i>Rede Cloudflare</span>
+        </div>
+      </div>
+
+      <!-- Race Mode Panel -->
+      <div id="racePanel" class="panel race-panel hidden">
+        <div class="panel-header">
+          <h2>🏁 Corrida em Tempo Real — CPU Local vs GPU Remota</h2>
+          <div id="raceSpeedupBadge" class="speedup-badge hidden"></div>
+        </div>
+        <div class="race-grid">
+          <div class="race-card" id="raceCardLeft">
+            <div class="race-card-top">
+              <strong id="raceLeftTitle">Pista A (CPU)</strong>
+              <span id="raceLeftTimer" class="timer-pill">Aguardando...</span>
+            </div>
+            <div class="race-img-wrap">
+              <img id="raceLeftImg" class="hidden" alt="Resultado Pista A" />
+              <div id="raceLeftPlaceholder" class="race-placeholder">Processando...</div>
+            </div>
+            <div id="raceLeftStats" class="race-stats"></div>
+          </div>
+
+          <div class="race-card" id="raceCardRight">
+            <div class="race-card-top">
+              <strong id="raceRightTitle">Pista B (GPU)</strong>
+              <span id="raceRightTimer" class="timer-pill">Aguardando...</span>
+            </div>
+            <div class="race-img-wrap">
+              <img id="raceRightImg" class="hidden" alt="Resultado Pista B" />
+              <div id="raceRightPlaceholder" class="race-placeholder">Processando...</div>
+            </div>
+            <div id="raceRightStats" class="race-stats"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Benchmark History & Chart (SQLite DO) -->
+      <div class="panel history-panel">
+        <div class="panel-header">
+          <div>
+            <h2>Histórico de Benchmarks (SQLite Durable Object)</h2>
+            <p class="hint">Comparativo persistente de execuções para gráficos e relatório</p>
+          </div>
+          <div class="header-actions">
+            <button id="btnExportCsv" class="btn btn-sm">⬇ Exportar CSV</button>
+            <button id="btnClearHistory" class="btn btn-sm btn-danger">Limpar</button>
+          </div>
+        </div>
+
+        <div id="speedupChart" class="chart-box"></div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Hora</th>
+                <th>Tipo / Cena</th>
+                <th>Res / SPP</th>
+                <th>Nó / Divisão</th>
+                <th>Modo</th>
+                <th>Path Trace</th>
+                <th>NLM</th>
+                <th>PCIe</th>
+                <th>Rede</th>
+                <th>Total</th>
+              </tr>
+            </thead>
+            <tbody id="historyBody">
+              <tr><td colspan="10" class="hint" style="text-align:center;">Nenhuma execução registrada ainda.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/viewport3d.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
