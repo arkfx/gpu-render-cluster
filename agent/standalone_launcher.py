@@ -73,8 +73,11 @@ def _load_saved_token() -> str:
     env_tok = os.environ.get("NODE_AUTH_TOKEN", "").strip()
     if env_tok:
         return env_tok
-    for name in ("token.txt", ".gpur_token"):
-        p = _app_dir() / name
+    candidates = [_app_dir() / "token.txt", _app_dir() / ".gpur_token"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "embedded_token.txt")
+    for p in candidates:
         if p.is_file():
             tok = p.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
             if tok and tok[0].strip():

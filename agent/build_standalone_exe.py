@@ -8,13 +8,32 @@ Bundles:
 
 from __future__ import annotations
 
+import argparse
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 
+def _read_dev_vars_token(repo: Path) -> str:
+    dev_vars = repo / "worker" / ".dev.vars"
+    if not dev_vars.is_file():
+        return ""
+    for line in dev_vars.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if line.strip().startswith("NODE_AUTH_TOKEN="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Build standalone GPUR_Studio_Node.exe")
+    parser.add_argument(
+        "--embed-token",
+        action="store_true",
+        help="Embed NODE_AUTH_TOKEN from worker/.dev.vars inside the compiled .exe (never committed to git)",
+    )
+    args = parser.parse_args()
+
     repo = Path(__file__).resolve().parent.parent
     engine_exe = repo / "engine" / "engine_cpu.exe"
     public_src = repo / "worker" / "public"
@@ -35,6 +54,16 @@ def main() -> None:
         if not src.is_file():
             raise SystemExit(f"[ERROR] Missing UI asset: {src}")
         shutil.copy2(src, stage_public / fname)
+
+    extra_data: list[str] = []
+    if args.embed_token:
+        tok = _read_dev_vars_token(repo)
+        if not tok:
+            raise SystemExit("[ERROR] --embed-token requested, but NODE_AUTH_TOKEN not found in worker/.dev.vars")
+        tok_file = build_root / "embedded_token.txt"
+        tok_file.write_text(tok + "\n", encoding="utf-8")
+        extra_data.extend(["--add-data", f"{tok_file};."])
+        print("[Build] Embedding local NODE_AUTH_TOKEN inside binary (gitignored).", flush=True)
 
     excludes = [
         "numpy", "PIL", "Pillow", "tkinter", "matplotlib", "scipy", "pandas",
@@ -60,6 +89,7 @@ def main() -> None:
         f"{engine_exe};.",
         "--add-data",
         f"{stage_public};public",
+        *extra_data,
         "--hidden-import",
         "websockets",
         "--hidden-import",
@@ -80,7 +110,7 @@ def main() -> None:
         str(repo / "agent" / "standalone_launcher.py"),
     ]
 
-    print("[Build] Running PyInstaller:", " ".join(cmd), flush=True)
+    print("[Build] Running PyInstaller...", flush=True)
     res = subprocess.run(cmd, cwd=str(repo))
     if res.returncode != 0:
         raise SystemExit(res.returncode)
