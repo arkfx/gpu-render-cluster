@@ -40,6 +40,8 @@ gpu-render-cluster/
 ├── agent/                   # Ponte WebSocket (WSS 443) <-> Socket TCP local + Plano B Offline
 │   ├── tcp_client.py
 │   ├── node_agent.py
+│   ├── standalone_launcher.py   # Launcher tudo-em-um (Online + Offline + Híbrido)
+│   ├── build_standalone_exe.py  # Empacota GPUR_Studio_Node.exe (PyInstaller --onefile)
 │   └── test_e2e_cluster.py
 ├── worker/                  # Cloudflare Worker + Durable Object (SQLite) + Dashboard Web
 │   ├── wrangler.jsonc
@@ -76,21 +78,20 @@ npx wrangler secret put NODE_AUTH_TOKEN
 npx wrangler deploy
 ```
 
-### 3. Conectar o Nó CPU Local ao Worker
+### 3. Executável Tudo-em-Um (Windows — 1 clique, sem precisar instalar Python)
+Para gerar o executável único [`GPUR_Studio_Node.exe`](agent/build_standalone_exe.py) contendo `engine_cpu.exe` + ponte Cloudflare + interface Web Offline:
 ```powershell
-pip install -r agent/requirements.txt
-python agent/node_agent.py `
-  --worker-url wss://gpu-render-cluster.<subdominio>.workers.dev/ws/node `
-  --token <SEU_NODE_AUTH_TOKEN> `
-  --node-id laptop-cpu `
-  --label "Laptop Apresentação (OpenMP)"
+pip install -r agent/requirements.txt pyinstaller
+python agent/build_standalone_exe.py
+.\dist\GPUR_Studio_Node.exe
 ```
+Ao abrir o `GPUR_Studio_Node.exe`, um menu interativo permite escolher:
+1. **Conectar na Cloudflare** (Cluster Remoto + GPU Colab);
+2. **Modo Offline Local** (Plano B — 100% sem internet em `http://127.0.0.1:8000`);
+3. **Modo Híbrido** (Cloudflare + Painel Offline rodando simultaneamente);
+4. **Autoteste C++/OpenMP** (`--self-test`).
+
+*(Alternativamente, via Python direto: `python agent/node_agent.py --worker-url wss://gpu-render-cluster.<subdominio>.workers.dev/ws/node --token <SEU_NODE_AUTH_TOKEN>` ou `python agent/node_agent.py --offline-ui`.)*
 
 ### 4. Conectar o Nó GPU no Google Colab
-Abra [`colab/apresentacao_colab.ipynb`](colab/apresentacao_colab.ipynb) com runtime **GPU T4**, execute a **Célula 2** (baixa e compila `engine_cuda`) e a **Célula 5** informando sua URL `wss://.../ws/node` e o `NODE_AUTH_TOKEN`.
-
-### 5. Plano B — Modo 100% Offline
-```powershell
-python agent/node_agent.py --offline-ui --http-port 8000 --engine-port 9000
-```
-Acesse `http://127.0.0.1:8000` para usar a mesma interface web conectada diretamente ao servidor Socket TCP local.
+Abra [`colab/apresentacao_colab.ipynb`](colab/apresentacao_colab.ipynb) com runtime **GPU T4**, cole seu `NODE_AUTH_TOKEN` na **Célula 1** e execute (a célula baixa o código, compila `engine_cuda`, inicia o servidor TCP e conecta automaticamente ao cluster).

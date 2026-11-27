@@ -11,6 +11,7 @@ import os
 import platform
 import sqlite3
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -205,13 +206,25 @@ async def run_cluster_agent(args: argparse.Namespace) -> None:
             backoff = min(backoff * 1.5, 4.0)
 
 
-def run_offline_ui(args: argparse.Namespace) -> None:
-    """Plan B: Serve the exact same web dashboard locally with zero internet dependency."""
-    public_dir = (Path(__file__).resolve().parent.parent / "worker" / "public").resolve()
+def resolve_public_dir(override: str | Path | None = None) -> Path:
+    if override:
+        return Path(override).resolve()
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "public"
+        if bundled.exists():
+            return bundled.resolve()
+    return (Path(__file__).resolve().parent.parent / "worker" / "public").resolve()
+
+
+def create_offline_server(args: argparse.Namespace) -> ThreadingHTTPServer:
+    """Plan B: Build ThreadingHTTPServer serving the exact same web dashboard locally."""
+    public_dir = resolve_public_dir(getattr(args, "public_dir", None))
     if not public_dir.exists():
         print(f"[ERROR] Static UI folder not found at {public_dir}")
         sys.exit(1)
 
+    db_lock = threading.Lock()
     db = sqlite3.connect(":memory:", check_same_thread=False)
     db.execute(
         """
@@ -244,7 +257,7 @@ def run_offline_ui(args: argparse.Namespace) -> None:
 
     class OfflineHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *a: Any) -> None:
-            print(f"[OfflineUI] {fmt % a}")
+            print(f"[OfflineUI] {fmt % a}", flush=True)
 
         def _send_json(self, obj: Any, status: int = 200) -> None:
             data = json.dumps(obj).encode("utf-8")
@@ -284,10 +297,11 @@ def run_offline_ui(args: argparse.Namespace) -> None:
                 return
 
             if path == "/api/history":
-                rows = db.execute(
-                    "SELECT * FROM benchmark_runs ORDER BY created_at DESC LIMIT 100"
-                ).fetchall()
-                cols = [d[0] for d in db.execute("SELECT * FROM benchmark_runs LIMIT 0").description]
+                with db_lock:
+                    rows = db.execute(
+                        "SELECT * FROM benchmark_runs ORDER BY created_at DESC LIMIT 100"
+                    ).fetchall()
+                    cols = [d[0] for d in db.execute("SELECT * FROM benchmark_runs LIMIT 0").description]
                 self._send_json({"runs": [dict(zip(cols, r)) for r in rows]})
                 return
 
@@ -308,8 +322,9 @@ def run_offline_ui(args: argparse.Namespace) -> None:
         def do_DELETE(self) -> None:
             path = urllib.parse.urlparse(self.path).path
             if path == "/api/history":
-                db.execute("DELETE FROM benchmark_runs")
-                db.commit()
+                with db_lock:
+                    db.execute("DELETE FROM benchmark_runs")
+                    db.commit()
                 self._send_json({"ok": True})
                 return
             self.send_error(404)
@@ -317,12 +332,21 @@ def run_offline_ui(args: argparse.Namespace) -> None:
         def _execute_local(self, body: dict[str, Any], mode_override: str | None = None) -> dict[str, Any]:
             job_type = body.get("jobType", "path_trace")
             params = dict(body.get("params", {}))
+            info = ping_engine(engine_host, engine_port)
+            caps = info["capabilities"]
+            failover_used = False
+            failover_reason = ""
+
             if mode_override:
                 params["mode"] = mode_override
             elif params.get("mode", "auto") == "auto":
-                info = ping_engine(engine_host, engine_port)
-                caps = info["capabilities"]
                 params["mode"] = "cuda_shared" if "cuda_shared" in caps else "cpu_omp"
+
+            if params["mode"] not in caps:
+                orig = params["mode"]
+                params["mode"] = "cpu_omp" if "cpu_omp" in caps else "cpu_seq"
+                failover_used = True
+                failover_reason = f"Modo '{orig}' indisponível offline; executado em {params['mode']}."
 
             img_b64 = body.get("imageB64", "")
             img_bytes = base64.b64decode(img_b64) if img_b64 else b""
@@ -336,33 +360,34 @@ def run_offline_ui(args: argparse.Namespace) -> None:
 
             run_id = str(uuid.uuid4())
             created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            db.execute(
-                """
-                INSERT INTO benchmark_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    run_id,
-                    created_at,
-                    job_type,
-                    params.get("scene", "upload" if job_type == "denoise_image" else "cornell"),
-                    res["width"],
-                    res["height"],
-                    int(params.get("spp", 0)),
-                    int(params.get("maxBounces", 0)),
-                    1 if params.get("nlmEnabled", True) else 0,
-                    "local-offline",
-                    f"Offline ({res['deviceName']})",
-                    params["mode"],
-                    m["tRaytraceMs"],
-                    m["tDenoiseMs"],
-                    m["tTransferMs"],
-                    m["tEncodeMs"],
-                    net_ms,
-                    m["tTotalMs"],
-                    m["raysCast"],
-                ),
-            )
-            db.commit()
+            with db_lock:
+                db.execute(
+                    """
+                    INSERT INTO benchmark_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        run_id,
+                        created_at,
+                        job_type,
+                        params.get("scene", "upload" if job_type == "denoise_image" else "cornell"),
+                        res["width"],
+                        res["height"],
+                        int(params.get("spp", 0)),
+                        int(params.get("maxBounces", 0)),
+                        1 if params.get("nlmEnabled", True) else 0,
+                        "local-offline",
+                        f"Offline ({res['deviceName']})",
+                        params["mode"],
+                        m["tRaytraceMs"],
+                        m["tDenoiseMs"],
+                        m["tTransferMs"],
+                        m["tEncodeMs"],
+                        net_ms,
+                        m["tTotalMs"],
+                        m["raysCast"],
+                    ),
+                )
+                db.commit()
 
             return {
                 "jobId": run_id,
@@ -375,7 +400,8 @@ def run_offline_ui(args: argparse.Namespace) -> None:
                 "metrics": m,
                 "rawJpegB64": _encode_b64(res["rawJpeg"]),
                 "denoisedJpegB64": _encode_b64(res["denoisedJpeg"]),
-                "failoverUsed": False,
+                "failoverUsed": failover_used,
+                "failoverReason": failover_reason,
             }
 
         def do_POST(self) -> None:
@@ -433,7 +459,6 @@ def run_offline_ui(args: argparse.Namespace) -> None:
                     self._send_json({"wallMs": round((time.perf_counter() - t0) * 1000.0, 2), "parallelExecuted": False, "nlm": nlm_res, "bloom": bloom_res})
                     return
                 if path == "/api/race":
-                    # Offline race compares CPU Sequential vs CPU OpenMP (or CUDA if available)
                     left_mode = body.get("leftMode", "cpu_seq")
                     right_mode = body.get("rightMode", "cpu_omp")
                     left = self._execute_local(body, mode_override=left_mode)
@@ -444,13 +469,20 @@ def run_offline_ui(args: argparse.Namespace) -> None:
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.http_port), OfflineHandler)
-    print(f"[OfflineUI] Plan B local dashboard running at http://127.0.0.1:{args.http_port}")
-    print(f"[OfflineUI] Forwarding jobs via TCP socket to {engine_host}:{engine_port}")
+    return ThreadingHTTPServer(("127.0.0.1", args.http_port), OfflineHandler)
+
+
+def run_offline_ui(args: argparse.Namespace) -> None:
+    """Plan B: Serve the exact same web dashboard locally with zero internet dependency."""
+    server = create_offline_server(args)
+    print(f"[OfflineUI] Plan B local dashboard running at http://127.0.0.1:{args.http_port}", flush=True)
+    print(f"[OfflineUI] Forwarding jobs via TCP socket to {args.engine_host}:{args.engine_port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[OfflineUI] Shutting down.")
+        print("\n[OfflineUI] Shutting down.", flush=True)
+    finally:
+        server.server_close()
 
 
 def main() -> None:
